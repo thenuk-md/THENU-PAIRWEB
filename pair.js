@@ -1,6 +1,7 @@
 const express = require('express');
 const fs = require('fs');
-const { exec } = require("child_process");
+const path = require('path');
+const crypto = require('crypto');
 let router = express.Router()
 const pino = require("pino");
 const {
@@ -19,9 +20,14 @@ function removeFile(FilePath) {
 }
 
 router.get('/', async (req, res) => {
-    let num = req.query.number;
+    let num = String(req.query.number || '').replace(/[^0-9]/g, '');
+    if (!num) return res.status(400).send({ code: "Enter a phone number" });
+    const missing = ['MEGA_EMAIL', 'MEGA_PASSWORD'].filter((key) => !process.env[key]);
+    if (missing.length) return res.send({ code: `Server is missing ${missing.join(', ')}` });
+    // Each request gets its own folder so two visitors never share WhatsApp credentials.
+    const sessionDir = path.join('session', crypto.randomUUID());
     async function PrabathPair() {
-        const { state, saveCreds } = await useMultiFileAuthState(`./session`);
+        const { state, saveCreds } = await useMultiFileAuthState(sessionDir);
         try {
             let PrabathPairWeb = makeWASocket({
                 auth: {
@@ -35,7 +41,6 @@ router.get('/', async (req, res) => {
 
             if (!PrabathPairWeb.authState.creds.registered) {
                 await delay(1500);
-                num = num.replace(/[^0-9]/g, '');
                 const code = await PrabathPairWeb.requestPairingCode(num);
                 if (!res.headersSent) {
                     await res.send({ code });
@@ -48,9 +53,7 @@ router.get('/', async (req, res) => {
                 if (connection === "open") {
                     try {
                         await delay(10000);
-                        const sessionPrabath = fs.readFileSync('./session/creds.json');
-
-                        const auth_path = './session/';
+                        const auth_path = sessionDir + '/';
                         const user_jid = jidNormalizedUser(PrabathPairWeb.user.id);
 
                       function randomMegaId(length = 6, numberLength = 4) {
@@ -74,22 +77,26 @@ router.get('/', async (req, res) => {
                         });
 
                     } catch (e) {
-                        exec('pm2 restart prabath');
+                        console.log('Could not deliver the session ID: ' + e.message);
                     }
 
                     await delay(100);
-                    return await removeFile('./session');
-                    process.exit(0);
-                } else if (connection === "close" && lastDisconnect && lastDisconnect.error && lastDisconnect.error.output.statusCode !== 401) {
+                    PrabathPairWeb.end();
+                    removeFile(sessionDir);
+                } else if (connection === "close" && lastDisconnect?.error) {
+                    const status = lastDisconnect.error.output?.statusCode;
+                    // Logged out, or the code expired before anyone entered it.
+                    if (status === 401 || (status === 408 && !state.creds.account)) {
+                        removeFile(sessionDir);
+                        return;
+                    }
                     await delay(10000);
                     PrabathPair();
                 }
             });
         } catch (err) {
-            exec('pm2 restart prabath-md');
-            console.log("service restarted");
-            PrabathPair();
-            await removeFile('./session');
+            console.log('Pairing failed: ' + err.message);
+            removeFile(sessionDir);
             if (!res.headersSent) {
                 await res.send({ code: "Service Unavailable" });
             }
@@ -100,7 +107,6 @@ router.get('/', async (req, res) => {
 
 process.on('uncaughtException', function (err) {
     console.log('Caught exception: ' + err);
-    exec('pm2 restart prabath');
 });
 
 
